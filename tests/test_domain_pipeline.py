@@ -159,3 +159,42 @@ def test_split_phone_redacted() -> None:
     second = dict(first, raw_id="2", text="000000")
     info = summarize([first, second])
     assert info["question"] == "电话[手机]" and "手机" in info["flags"]
+
+
+def test_production_import_scope(client: TestClient, monkeypatch: pytest.MonkeyPatch, session: Session) -> None:
+    """使用隔离客户端、环境替身和会话验证生产禁用样本并要求真实商品，返回空，断言失败抛 AssertionError。"""
+    assert client.get("/api/imports").json()["demo_enabled"] is True
+    monkeypatch.setenv("ATLAS_ENV", "production")
+    assert client.get("/api/imports").json()["demo_enabled"] is False
+    assert client.post("/api/imports/demo").status_code == 403
+    files = [("files", (name, data, "application/octet-stream")) for name, data in demo_files("shop-a").items()]
+    for form in ({}, {"product_id": "bad sku"}, {"product_id": "x" * 81}):
+        assert client.post("/api/imports/sqlite", files=files, data=form).status_code == 422
+    for model in (Draft, RawChat, ImportBatch):
+        assert session.scalar(select(func.count()).select_from(model)) == 0
+    form = {"product_id": "NORTH:PACK-02"}
+    result = client.post("/api/imports/sqlite", files=files, data=form).raise_for_status().json()
+    assert result["created"] > 0
+    # 换商品不能将既有来源重分配或重复生成草稿。
+    repeat = client.post("/api/imports/sqlite", files=files, data={"product_id": "WEST"}).raise_for_status().json()
+    assert repeat["created"] == 0 and repeat["duplicates"] == result["read"]
+    assert set(session.scalars(select(Draft.product_id))) == {"NORTH:PACK-02"}
+    assert set(session.scalars(select(Draft.source_version))) == {"1"}
+
+
+def test_production_training_export_rejects_demo(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, session: Session,
+) -> None:
+    """使用管理员客户端、环境替身和会话核验历史样本不能导向正式训练，返回空，断言失败抛 AssertionError。"""
+    from app.domain import seed
+
+    seed(session, "shop-a")
+    session.commit()
+    result = client.get("/api/exports/sharegpt").raise_for_status()
+    assert result.headers["X-Atlas-Environment"] == "test"
+    assert result.json() and all(row["source_version"] == "demo-v1" for row in result.json())
+    monkeypatch.setenv("ATLAS_ENV", "production")
+    for kind in ("sharegpt", "dpo", "openai", "alpaca"):
+        assert client.get(f"/api/exports/{kind}").status_code == 409
+    clean = client.get("/api/exports/sharegpt", params={"product_id": "PACK-NORTH"}).raise_for_status()
+    assert clean.headers["X-Atlas-Environment"] == "production" and clean.json() == []

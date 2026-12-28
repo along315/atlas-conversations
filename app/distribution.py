@@ -3,6 +3,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 from typing import Literal
 
 from fastapi import HTTPException, Response
@@ -98,6 +99,11 @@ def download(session: Session, me: Actor, kind: Format, product_id: str | None) 
     for index, (draft, article, preference, chunk_id, chunk_text) in enumerate(session.execute(stmt)):
         if index >= 5000:
             raise HTTPException(413, "单次最多导出 5000 行，请按商品缩小范围")
+        # 拒绝整批而非静默少发一部分，避免两份训练导出错配。旧的种子还可能仅有演示标注。
+        if os.getenv("ATLAS_ENV") == "production" and kind in {"sharegpt", "alpaca", "openai", "dpo"} and (
+                (article.source == "SQLite" and article.source_version == "demo-v1") or
+                (preference and preference.annotation == "demo")):
+            raise HTTPException(409, "当前商品包含演示样本，请先撤回后再导出训练数据")
         row = export_row(kind, draft, article, preference)
         if (row is None or not valid_value(article.source) or not valid_value(article.source_version)
                 or not valid_value(draft.product_id)):
@@ -124,6 +130,7 @@ def download(session: Session, me: Actor, kind: Format, product_id: str | None) 
     audit(session, me, "conversation.export", manifest.id, {"format": kind, "count": len(rows), "skipped": excluded})
     session.commit()
     return Response(data, media_type=mime, headers={"X-Export-Id": manifest.id, "X-Export-Skipped": str(excluded),
+                    "X-Atlas-Environment": os.getenv("ATLAS_ENV", "development"),
                     "Content-Disposition": f'attachment; filename="{kind}-{manifest.id}.{extension}"'})
 
 

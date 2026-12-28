@@ -160,8 +160,9 @@ def insert_unique(session: Session, model: type, values: dict, keys: list[str]) 
     return session.scalars(select(model.id).where(*criteria)).one(), False
 
 
-def import_batch(session: Session, shop_id: str, records: list[dict]) -> tuple[ImportBatch, list[Draft]]:
-    """将 records 事件列表写入 Session 下 shop_id 字符串对应店铺，返回批次及草稿列表，持久化失败抛数据库异常。"""
+def import_batch(session: Session, shop_id: str, records: list[dict], product_id: str = "TRAVEL-01",
+                 *, demo: bool = False) -> tuple[ImportBatch, list[Draft]]:
+    """按会话、店铺字符串、事件列表、商品字符串和内置样本标记创建批次与草稿列表，持久化失败抛数据库异常。"""
     details, eligible, drafts = [], [], []
     duplicate_count = filtered = 0
     # 多进程导入交叠文件时统一锁顺序，降低唯一索引互等风险，分段再恢复原始顺序。
@@ -187,8 +188,9 @@ def import_batch(session: Session, shop_id: str, records: list[dict]) -> tuple[I
         info = summarize(segment)
         conversation = segment[0]["conversation"]
         key = digest(shop_id, conversation)[:20] + "-" + digest(info["raw_ids"])[:16]
-        draft = Draft(shop_id=shop_id, source="SQLite", external_id=key, source_version="1",
-                      payload_digest=digest(info["raw_ids"]), product_id="TRAVEL-01", **info)
+        # 来源版本随审核快照一并冻结，避免示例在重新标注后失去其内置来源标记。
+        draft = Draft(shop_id=shop_id, source="SQLite", external_id=key, source_version="demo-v1" if demo else "1",
+                      payload_digest=digest(info["raw_ids"]), product_id=product_id, **info)
         session.add(draft)
         drafts.append(draft)
     batch = ImportBatch(shop_id=shop_id, read=len(records), inserted=len(records) - duplicate_count,

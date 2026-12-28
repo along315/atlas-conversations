@@ -23,14 +23,17 @@ export function RawMessage({id,close,cleaned}:{id:string;close:()=>void;cleaned?
 
 /** 处理合成样本与 SQLite 文件导入。参数为管理员标志、跳转及写入锁，返回批次工作台。提交失败保留输入。 */
 export default function ImportDesk({admin,inspect,busy,lock}:ImportProps) {
-  const [upload,setUpload] = useState(false)
+  const [uploadSelected,setUpload] = useState(false)
   const [epoch,setEpoch] = useState(0)
   const [selected,setSelected] = useState("")
   const [error,setError] = useState("")
   const [offset,setOffset] = useState(0)
   const [files,setFiles] = useState<File[]>([])
   const [fileError,setFileError] = useState("")
-  const batches = useQuery<{items:Batch[]}>("/api/imports?limit=31&offset="+offset,epoch)
+  const batches = useQuery<{items:Batch[];demo_enabled:boolean}>("/api/imports?limit=31&offset="+offset,epoch)
+  // 尚未收到能力声明时只呈现上传路径，避免在正式库或请求失败时短暂展示样本入口。
+  const demoEnabled = batches.data?.demo_enabled === true
+  const upload = uploadSelected || !demoEnabled
   const id = selected || batches.data?.items[0]?.id
   const detail = useQuery<Batch & {items:Line[]}>(id?"/api/imports/"+encodeURIComponent(id):null,epoch)
   /** 切换文件或样本来源。参数 event 为按钮点击事件，无返回值及异常。 */
@@ -92,11 +95,12 @@ export default function ImportDesk({admin,inspect,busy,lock}:ImportProps) {
       <button disabled={busy} onClick={back}>进入审核队列<ArrowRight/></button></div>
     <section className="panel stack">
       <div className="panel-head"><h2><Database/>数据来源</h2><div className="segmented">
-        <button disabled={busy} className={!upload?"active":""} value="demo" aria-pressed={!upload} onClick={changeMode}>合成样本</button>
+        {demoEnabled && <button disabled={busy} className={!upload?"active":""} value="demo" aria-pressed={!upload} onClick={changeMode}>合成样本</button>}
         <button disabled={busy} className={upload?"active":""} value="sqlite" aria-pressed={upload} onClick={changeMode}>上传分库</button>
       </div></div>
       <form onSubmit={submit} className="stack">
         {upload && <>
+          <label className="field">商品编码<input name="product_id" required maxLength={80} pattern="[A-Za-z0-9_:\x2D]{1,80}" defaultValue={demoEnabled?"TRAVEL-01":""} disabled={busy}/></label>
           <label>MSG0.db 至 MSG5.db 和 MicroMsg.db<input name="files" type="file" multiple required accept=".db" disabled={busy} onChange={preview}/></label>
           <div className="actions">{shards.map(/** 核对七库覆盖情况。参数为期望文件名字符串，返回就绪标记，无异常。 */
             name=>{
@@ -110,7 +114,7 @@ export default function ImportDesk({admin,inspect,busy,lock}:ImportProps) {
           <label className="field">结束时间（含）<input type="datetime-local" name="end" step="1"/></label>
           <button className="primary" disabled={busy || !!fileError}><FileUp/>{busy?"正在导入…":upload?"上传并清洗":"导入合成样本"}</button>
         </div>
-        <small>本地时间，留空读取全部。仅使用授权的合成数据。</small>
+        <small>本地时间，留空读取全部。{upload?"请按商品分批上传已获授权的分库文件。":"仅使用授权的合成数据。"}</small>
         {(fileError || error) && <p className="error" role="alert">{fileError || error}</p>}
       </form>
     </section>

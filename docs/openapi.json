@@ -206,7 +206,7 @@
     "/api/imports/sqlite": {
       "post": {
         "summary": "Upload",
-        "description": "校验 Session、Actor、七个 UploadFile 及整数秒区间，返回批次 dict，重复文件、超限或格式错误抛 HTTPException。",
+        "description": "校验 Session、Actor、七个 UploadFile、商品编码和整数秒区间，返回批次 dict，格式或范围错误抛 HTTPException。",
         "operationId": "upload_api_imports_sqlite_post",
         "requestBody": {
           "content": {
@@ -1024,6 +1024,18 @@
             },
             "type": "array",
             "title": "Files"
+          },
+          "product_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_:-]{1,80}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Product Id"
           },
           "start": {
             "type": "integer",

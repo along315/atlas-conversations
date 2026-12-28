@@ -16,7 +16,7 @@ ATLAS_EMBEDDING_MODE=local python -m pytest -q tests/test_domain*.py
 ATLAS_EMBEDDING_MODE=local python -m pytest -q
 ```
 
-1. 使用 A 店运营账号打开导入清洗。新建的空业务库第一次调用 `POST /api/imports/demo` 可读 36 条物理消息，35 条进入只追加层，1 条为跨库重复，2 条被清洗过滤。第二次读相同窗口时新增原文和草稿均为 0。若已执行初始化，第一次手工导入即是重放，查看首个合成批次对比。默认 UTC 起点为 2025-01-01 00:00:00。
+1. 使用 A 店运营账号打开导入清洗。隔离开发或测试库第一次调用 `POST /api/imports/demo` 可读 36 条物理消息，35 条进入只追加层，1 条为跨库重复，2 条被清洗过滤。第二次读相同窗口时新增原文和草稿均为 0。若已执行初始化，第一次手工导入即是重放，查看首个合成批次对比。默认 UTC 起点为 2025-01-01 00:00:00。
 2. 审核队列中的合成基线每店有 10 篇批准文章，另有被驳回的四份指南话术、未决说明、联系方式、过时金额和群聊。用管理员按原始消息 ID 单条对照，普通运营访问原文得到 403。工作区只返回类型标记。
 3. 查询 `GET /api/knowledge/search?product_id=TRAVEL-01&q=指南`。A 店应为两份，B 店为一份。取 A 店命中的 id，读取 `GET /api/conversations/{id}`，以返回的 revision 及完整 question、answer 发起 PUT。把答案改成三份后先只保存，检索继续返回两份。
 4. 用审核员调用 `POST /api/conversations/{id}/review`，提交保存后的 revision 与 action=approve。确认 index_status 为 ready 且 published_version 等于 version，重问应得到三份。沿用旧修订号再审应为 409。查看 `GET /api/knowledge/{id}` 复核文章 ID、块 ID、审核人、来源版本及发布时间。
@@ -74,7 +74,13 @@ sequenceDiagram
 
 ## 输入、清洗和质量
 
-`POST /api/imports/sqlite` 采用 multipart，files 重复七次。MicroMsg.db 只含 Contact(UserName, NickName)，MSG0.db 至 MSG5.db 各含 MSG(localId, StrTalker, CreateTime, IsSender, Type, StrContent)。时间按 UTC 整数秒，start、end 均包含端点。IsSender=1 为客服，Type=1 为文本。群会话标识以 @chatroom 结尾，入站文本首行包含成员标识、冒号和换行，成员经 Contact 映射。仅接受合成明文结构。解析器禁用可信 schema，设只读、列数、字段长度和 SQLite 执行步数预算，拒绝视图、额外业务对象和重复文件名。每库最多 2 MiB，每批最多 2,000 条消息，单条最多 4,000 字。应在入口代理另设 multipart 总请求体上限。
+正式部署设定 `ATLAS_ENV=production`。这时 `GET /api/imports` 返回 `demo_enabled=false`，页面只显示分库上传，内置导入接口 `POST /api/imports/demo` 拒绝请求并记录审计。停用入口不会清理已有样本，正式环境应使用新库，不要直接切换演示库的环境标记。
+
+上传时将一个商品的七个分库放在同一请求中，另以表单字段 `product_id` 提交 1 至 80 位的英文字母、数字、下划线、冒号或连字符组合，例如 `PACK-NORTH-02`。正式部署必填，开发和测试省略时沿用 `TRAVEL-01`。每条新草稿固定归属本次商品，消息去重范围仍为全店，换商品重传不会重绑旧草稿。审核前应核对商品，无法按商品拆分的单条内容可用 `POST /api/ingest` 单独指定归属。
+
+训练导出附 `X-Atlas-Environment` 响应头，便于生产 P11 拒绝来自开发或测试部署的批次。内置样本的 SQLite 来源版本标记为 `demo-v1`。生产训练导出遇到此标记或演示偏好标注时整批返回 409，需先复核并撤回有关条目。该标记无法代替对用户自行上传文件的来源审核。
+
+`POST /api/imports/sqlite` 采用 multipart，files 重复七次。MicroMsg.db 只含 Contact(UserName, NickName)，MSG0.db 至 MSG5.db 各含 MSG(localId, StrTalker, CreateTime, IsSender, Type, StrContent)。时间按 UTC 整数秒，start、end 均包含端点。IsSender=1 为客服，Type=1 为文本。群会话标识以 @chatroom 结尾，入站文本首行包含成员标识、冒号和换行，成员经 Contact 映射。仅接受上述固定结构的明文文件。解析器禁用可信 schema，设只读、列数、字段长度和 SQLite 执行步数预算，拒绝视图、额外业务对象和重复文件名。每库最多 2 MiB，每批最多 2,000 条消息，单条最多 4,000 字。应在入口代理另设 multipart 总请求体上限。
 
 [清洗规则](../app/cleaning.py) 先规范化全角和控制字符，再对同一份文本收集全部敏感区间。相交区间取并集，主因取优先级最高的标签。普通工作区只展示脱敏结果，批准写入和分发各自复核，禁止凭据、历史价格、空占位及危险指令进入下游。
 
@@ -145,7 +151,7 @@ sequenceDiagram
 
 ## 运维与剩余风险
 
-- 只允许合成分库进入本演示。原文以明文进入受限数据库表，触发器不能约束拥有删表或改触发器权限的所有者。部署前需区分迁移、备份和运行身份，禁止运行身份持有表所有权，原始层只授予必要的读取和插入权限。数据库卷、备份和传输应由部署设施加密，禁止把原始库复制到日常开发环境。
+- 示例和回归测试仅使用合成分库。正式实例只允许使用获准的明文导出，上传前按商品分批并移除不必要的个人信息。原文以明文进入受限数据库表，触发器不能约束拥有删表或改触发器权限的所有者。部署前需区分迁移、备份和运行身份，禁止运行身份持有表所有权，原始层只授予必要的读取和插入权限。数据库卷、备份和传输应由部署设施加密，禁止把原始库复制到日常开发环境。
 - 每次原文读取按管理员、店铺、原文 ID 和请求号核账。备份恢复应在隔离环境禁用对外 API，授权人员按批次复核可访问范围与原始层触发器后才能开放。销毁隔离演示库时按运维手册核对独立卷及备份清单，经授权后整卷清退并保留处置凭证。当前没有自动执行保留期限的清退任务，也没有按客户逐条销毁的入口。
 - 网关和 HTTP 访问日志应禁记查询串、请求体、响应体和认证头，尤其是 q 参数。业务审核流水只留动作和裁剪后的理由。供应商失败可按稿件 ID、版本、index_status 和 index_error 排查。
 - 每批独立分段，跨批重复原文能识别，迟到消息不会自动重排已发布段。服务接收端需在消费时复核 P02 版本或清单。未提供向已领取方自动发送撤销回执的通道。

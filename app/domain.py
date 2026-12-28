@@ -1,4 +1,5 @@
 """对话数据工坊的店铺鉴权入口、跨产品回流协议与可复现的合成初始化。"""
+import os
 import re
 from typing import Annotated, Literal
 
@@ -121,7 +122,7 @@ def seed(session: Session, shop_id: str) -> None:
     if session.scalar(select(ImportBatch.id).where(ImportBatch.shop_id == shop_id).limit(1)):
         return
     records = read_shards(demo_files(shop_id), 0, MAX_SECONDS)
-    batch, drafts = import_batch(session, shop_id, records)
+    batch, drafts = import_batch(session, shop_id, records, demo=True)
     reviewer = session.scalar(select(Account.id).where(Account.shop_id == shop_id, Account.role == "reviewer")
                               .order_by(Account.id).limit(1)) or "demo-reviewer"
     me = Actor(reviewer, "reviewer", shop_id, "合成审核员")
@@ -153,11 +154,20 @@ def batch_info(batch: ImportBatch, include_items: bool = True) -> dict:
     return details
 
 
-def load(session: Session, me: Actor, files: dict[str, bytes], start: int, end: int) -> dict:
-    """按 Session、Actor、文件字节映射和起止整数秒导入，返回结果 dict，格式异常抛 HTTPException。"""
+def demo_enabled() -> bool:
+    """无参数，返回当前部署是否允许内置样本的布尔值，不抛业务异常。"""
+    return os.getenv("ATLAS_ENV", "development") in {"development", "test"}
+
+
+def load(session: Session, me: Actor, files: dict[str, bytes], start: int, end: int,
+         product_id: str, *, demo: bool = False) -> dict:
+    """按会话、身份、文件字节映射、起止秒数、商品字符串和演示标记导入，返回批次字典，格式异常抛 HTTPException。"""
+    if not valid_value(product_id):
+        raise HTTPException(422, "请使用不含敏感信息的商品编码")
     records = read_shards(files, start, end)
-    batch, _ = import_batch(session, me.shop_id, records)
-    audit(session, me, "conversation.import", batch.id, batch_info(batch, False))
+    batch, _ = import_batch(session, me.shop_id, records, product_id, demo=demo)
+    audit(session, me, "conversation.import", batch.id, {**batch_info(batch, False),
+                                                       "product_id": product_id, "demo": demo})
     session.commit()
     return batch_info(batch)
 
@@ -165,23 +175,31 @@ def load(session: Session, me: Actor, files: dict[str, bytes], start: int, end: 
 @router.post("/imports/demo")
 def demo(session: DB, me: Staff, window: Window = Body(default_factory=Window)) -> dict:
     """以 Session、Actor 及 Window 生成合成分库并真实导入，返回批次 dict，窗口非法抛 HTTPException。"""
-    return load(session, me, demo_files(me.shop_id), window.start, window.end)
+    # 前端能力标记只用于呈现，直接调用接口也必须在生成样本和写库之前拦截。
+    if not demo_enabled():
+        deny(session, me, "imports.demo")
+    return load(session, me, demo_files(me.shop_id), window.start, window.end, "TRAVEL-01", demo=True)
 
 
 @router.post("/imports/sqlite")
 def upload(session: DB, me: Staff, files: list[UploadFile] = File(...),
+           product_id: str | None = Form(None, pattern=r"^[A-Za-z0-9_:-]{1,80}$"),
            start: int = Form(0), end: int = Form(MAX_SECONDS)) -> dict:
-    """校验 Session、Actor、七个 UploadFile 及整数秒区间，返回批次 dict，重复文件、超限或格式错误抛 HTTPException。"""
+    """校验 Session、Actor、七个 UploadFile、商品编码和整数秒区间，返回批次 dict，格式或范围错误抛 HTTPException。"""
+    if not product_id and not demo_enabled():
+        raise HTTPException(422, "正式导入必须指定商品编码")
     if len(files) != 7 or {f.filename for f in files} != FILES:
         raise HTTPException(422, "必须且只能各上传一次 MSG0.db 至 MSG5.db 和 MicroMsg.db")
-    return load(session, me, {f.filename: f.file.read(MAX_FILE + 1) for f in files}, start, end)
+    return load(session, me, {f.filename: f.file.read(MAX_FILE + 1) for f in files}, start, end,
+                product_id or "TRAVEL-01")
 
 
 @router.get("/imports")
 def batches(session: DB, me: Staff, limit: Limit = 30, offset: Offset = 0) -> dict:
     """按 Session、Actor 和分页整数查询批次摘要，返回 dict，数据库错误透传。"""
     stmt = select(ImportBatch).where(ImportBatch.shop_id == me.shop_id).order_by(ImportBatch.at.desc())
-    return {"items": [batch_info(b, False) for b in session.scalars(stmt.offset(offset).limit(limit))]}
+    return {"demo_enabled": demo_enabled(),
+            "items": [batch_info(b, False) for b in session.scalars(stmt.offset(offset).limit(limit))]}
 
 
 @router.get("/imports/{identifier}")

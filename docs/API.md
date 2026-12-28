@@ -10,7 +10,7 @@
 | GET | `/api/auth/me` | 返回 Actor 身份字典，身份缺失由依赖抛 401 |
 | GET | `/api/audit` | 按 Actor 店铺从 Session 分页读取审计，返回字典，越权或页码无效抛 403 或 422 |
 | POST | `/api/imports/demo` | 以 Session、Actor 及 Window 生成合成分库并真实导入，返回批次 dict，窗口非法抛 HTTPException |
-| POST | `/api/imports/sqlite` | 校验 Session、Actor、七个 UploadFile 及整数秒区间，返回批次 dict，重复文件、超限或格式错误抛 HTTPException |
+| POST | `/api/imports/sqlite` | 校验 Session、Actor、七个 UploadFile、商品编码和整数秒区间，返回批次 dict，格式或范围错误抛 HTTPException |
 | GET | `/api/imports` | 按 Session、Actor 和分页整数查询批次摘要，返回 dict，数据库错误透传 |
 | GET | `/api/imports/{identifier}` | 凭批次 ID 字符串、Session 和 Actor 读取脱敏结果，返回 dict，越界或不存在抛 HTTPException |
 | GET | `/api/raw/{identifier}` | 按原始记录 ID 字符串、Session 和管理员 Actor 单条读取并留痕，返回 dict，禁止越界并抛 HTTPException |
