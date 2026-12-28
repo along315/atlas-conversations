@@ -1,0 +1,1 @@
+# 使用公共依赖 FastAPI、SQLAlchemy、Pydantic、httpx 和 python-multipart，SQLite 由 Python 标准库提供。
