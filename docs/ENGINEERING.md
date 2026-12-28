@@ -78,7 +78,7 @@ sequenceDiagram
 
 上传时将一个商品的七个分库放在同一请求中，另以表单字段 `product_id` 提交 1 至 80 位的英文字母、数字、下划线、冒号或连字符组合，例如 `PACK-NORTH-02`。正式部署必填，开发和测试省略时沿用 `TRAVEL-01`。每条新草稿固定归属本次商品，消息去重范围仍为全店，换商品重传不会重绑旧草稿。审核前应核对商品，无法按商品拆分的单条内容可用 `POST /api/ingest` 单独指定归属。
 
-训练导出附 `X-Atlas-Environment` 响应头，便于生产 P11 拒绝来自开发或测试部署的批次。内置样本的 SQLite 来源版本标记为 `demo-v1`。生产训练导出遇到此标记或演示偏好标注时整批返回 409，需先复核并撤回有关条目。该标记无法代替对用户自行上传文件的来源审核。
+训练导出附 `X-Atlas-Environment` 响应头，便于生产 P11 拒绝来自开发或测试部署的批次。声明在主入口完成启动校验后冻结，并复核当前会话的数据库方言。进程未完成启动、部署环境发生变化、正式部署允许明文联调或正式请求未使用 PostgreSQL 时返回 `unverified`。内置样本的 SQLite 来源版本标记为 `demo-v1`。生产训练导出遇到此标记或演示偏好标注时整批返回 409，需先复核并撤回有关条目。该标记无法代替对用户自行上传文件的来源审核。
 
 `POST /api/imports/sqlite` 采用 multipart，files 重复七次。MicroMsg.db 只含 Contact(UserName, NickName)，MSG0.db 至 MSG5.db 各含 MSG(localId, StrTalker, CreateTime, IsSender, Type, StrContent)。时间按 UTC 整数秒，start、end 均包含端点。IsSender=1 为客服，Type=1 为文本。群会话标识以 @chatroom 结尾，入站文本首行包含成员标识、冒号和换行，成员经 Contact 映射。仅接受上述固定结构的明文文件。解析器禁用可信 schema，设只读、列数、字段长度和 SQLite 执行步数预算，拒绝视图、额外业务对象和重复文件名。每库最多 2 MiB，每批最多 2,000 条消息，单条最多 4,000 字。应在入口代理另设 multipart 总请求体上限。
 

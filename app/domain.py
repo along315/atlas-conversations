@@ -1,16 +1,17 @@
 """对话数据工坊的店铺鉴权入口、跨产品回流协议与可复现的合成初始化。"""
 import os
 import re
-from typing import Annotated, Literal
+from contextlib import asynccontextmanager
+from typing import Annotated, AsyncIterator, Literal
 
-from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from .cleaning import classify, clean, digest, quality
 from .conversation_store import Draft, ImportBatch, Preference, RawChat, Review
-from .core import Account, Actor, actor, audit, db, require
+from .core import Account, Actor, actor, audit, db, flag, require
 from .distribution import Format, download, manifests, valid_value
 from .knowledge import Encoder, build_index, encoder, published, search
 from .review_flow import get_draft, missing, record, review, save, summary
@@ -154,9 +155,33 @@ def batch_info(batch: ImportBatch, include_items: bool = True) -> dict:
     return details
 
 
-def demo_enabled() -> bool:
-    """无参数，返回当前部署是否允许内置样本的布尔值，不抛业务异常。"""
-    return os.getenv("ATLAS_ENV", "development") in {"development", "test"}
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """主入口验证配置后为 FastAPI 冻结本次部署的环境标记，返回异步上下文，配置异常抛 ValueError。"""
+    # 仅允许经过主入口启动校验且未放开明文联调的正式实例提供生产来源声明。
+    environment = os.getenv("ATLAS_ENV", "development")
+    if environment == "production" and flag("ATLAS_ALLOW_HTTP_PEERS", False):
+        environment = "unverified"
+    app.state.conversation_environment = environment
+    try:
+        yield
+    finally:
+        app.state.conversation_environment = "unverified"
+
+
+def verified_environment(request: Request, session: Session) -> str:
+    """根据请求的启动状态与会话的实际数据库方言返回环境字符串，未通过核验返回未验证标记，绑定失败抛数据库异常。"""
+    environment = getattr(request.app.state, "conversation_environment", "unverified")
+    if environment != os.getenv("ATLAS_ENV", "development"):
+        return "unverified"
+    if environment == "production" and session.get_bind().dialect.name != "postgresql":
+        return "unverified"
+    return environment
+
+
+def demo_enabled(request: Request, session: Session) -> bool:
+    """通过请求和数据库会话判断是否允许演示入口，返回布尔值，绑定失败抛数据库异常。"""
+    return verified_environment(request, session) in {"development", "test"}
 
 
 def load(session: Session, me: Actor, files: dict[str, bytes], start: int, end: int,
@@ -173,20 +198,20 @@ def load(session: Session, me: Actor, files: dict[str, bytes], start: int, end: 
 
 
 @router.post("/imports/demo")
-def demo(session: DB, me: Staff, window: Window = Body(default_factory=Window)) -> dict:
-    """以 Session、Actor 及 Window 生成合成分库并真实导入，返回批次 dict，窗口非法抛 HTTPException。"""
+def demo(request: Request, session: DB, me: Staff, window: Window = Body(default_factory=Window)) -> dict:
+    """以请求、会话、身份和时间窗口生成合成分库并真实导入，返回批次 dict，窗口非法或未经授权抛 HTTPException。"""
     # 前端能力标记只用于呈现，直接调用接口也必须在生成样本和写库之前拦截。
-    if not demo_enabled():
+    if not demo_enabled(request, session):
         deny(session, me, "imports.demo")
     return load(session, me, demo_files(me.shop_id), window.start, window.end, "TRAVEL-01", demo=True)
 
 
 @router.post("/imports/sqlite")
-def upload(session: DB, me: Staff, files: list[UploadFile] = File(...),
+def upload(request: Request, session: DB, me: Staff, files: list[UploadFile] = File(...),
            product_id: str | None = Form(None, pattern=r"^[A-Za-z0-9_:-]{1,80}$"),
            start: int = Form(0), end: int = Form(MAX_SECONDS)) -> dict:
-    """校验 Session、Actor、七个 UploadFile、商品编码和整数秒区间，返回批次 dict，格式或范围错误抛 HTTPException。"""
-    if not product_id and not demo_enabled():
+    """校验请求、会话、身份、七个 UploadFile、商品编码和整数秒区间，返回批次 dict，格式或范围错误抛 HTTPException。"""
+    if not product_id and not demo_enabled(request, session):
         raise HTTPException(422, "正式导入必须指定商品编码")
     if len(files) != 7 or {f.filename for f in files} != FILES:
         raise HTTPException(422, "必须且只能各上传一次 MSG0.db 至 MSG5.db 和 MicroMsg.db")
@@ -195,10 +220,10 @@ def upload(session: DB, me: Staff, files: list[UploadFile] = File(...),
 
 
 @router.get("/imports")
-def batches(session: DB, me: Staff, limit: Limit = 30, offset: Offset = 0) -> dict:
-    """按 Session、Actor 和分页整数查询批次摘要，返回 dict，数据库错误透传。"""
+def batches(request: Request, session: DB, me: Staff, limit: Limit = 30, offset: Offset = 0) -> dict:
+    """按请求、会话、身份和分页整数查询批次摘要，返回字典，数据库错误透传。"""
     stmt = select(ImportBatch).where(ImportBatch.shop_id == me.shop_id).order_by(ImportBatch.at.desc())
-    return {"demo_enabled": demo_enabled(),
+    return {"demo_enabled": demo_enabled(request, session),
             "items": [batch_info(b, False) for b in session.scalars(stmt.offset(offset).limit(limit))]}
 
 
@@ -349,6 +374,9 @@ def history(session: DB, me: Consumer, limit: Limit = 20, offset: Offset = 0) ->
 
 
 @router.get("/exports/{kind}")
-def export(kind: Format, session: DB, me: Consumer, product_id: Product | None = None) -> Response:
-    """用格式字符串、Session、Actor 和可选商品字符串创建文件 Response，超限或越权抛 HTTPException。"""
-    return download(session, me, kind, product_id)
+def export(kind: Format, request: Request, session: DB, me: Consumer, product_id: Product | None = None) -> Response:
+    """用格式字符串、请求、会话、身份和可选商品字符串创建文件响应，超限或越权抛 HTTPException。"""
+    environment = verified_environment(request, session)
+    response = download(session, me, kind, product_id)
+    response.headers["X-Atlas-Environment"] = environment
+    return response

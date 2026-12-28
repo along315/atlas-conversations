@@ -130,7 +130,6 @@ def download(session: Session, me: Actor, kind: Format, product_id: str | None) 
     audit(session, me, "conversation.export", manifest.id, {"format": kind, "count": len(rows), "skipped": excluded})
     session.commit()
     return Response(data, media_type=mime, headers={"X-Export-Id": manifest.id, "X-Export-Skipped": str(excluded),
-                    "X-Atlas-Environment": os.getenv("ATLAS_ENV", "development"),
                     "Content-Disposition": f'attachment; filename="{kind}-{manifest.id}.{extension}"'})
 
 

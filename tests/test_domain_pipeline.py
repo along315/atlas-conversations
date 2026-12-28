@@ -197,4 +197,43 @@ def test_production_training_export_rejects_demo(
     for kind in ("sharegpt", "dpo", "openai", "alpaca"):
         assert client.get(f"/api/exports/{kind}").status_code == 409
     clean = client.get("/api/exports/sharegpt", params={"product_id": "PACK-NORTH"}).raise_for_status()
-    assert clean.headers["X-Atlas-Environment"] == "production" and clean.json() == []
+    assert clean.headers["X-Atlas-Environment"] == "unverified" and clean.json() == []
+
+
+def test_training_header_requires_validated_startup(
+    monkeypatch: pytest.MonkeyPatch, session: Session,
+) -> None:
+    """用环境替身与隔离会话验证生产启动声明、数据库替换及环境漂移，返回空，核验失败抛 AssertionError。"""
+    from fastapi import FastAPI, Request
+    from sqlalchemy import create_engine
+
+    from app import core, domain, main
+
+    # 仅检查方言、启动校验与请求声明的契约。关闭自动建表，不连接 PostgreSQL，也不伪装成数据库集成验收。
+    database_url = "postgresql+psycopg:///contract_only"
+    postgres = create_engine(database_url)
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("ATLAS_BOOTSTRAP_SCHEMA", "0")
+    monkeypatch.setenv("ATLAS_ENV", "production")
+    monkeypatch.setenv("ATLAS_SECURE_COOKIE", "1")
+    monkeypatch.setenv("ATLAS_ALLOW_HTTP_PEERS", "0")
+    application = FastAPI(lifespan=main.lifespan)
+    request = Request({"type": "http", "app": application})
+    with Session(postgres) as bound:
+        assert domain.verified_environment(request, bound) == "unverified"
+        with pytest.raises(ValueError, match="PostgreSQL"), TestClient(application):
+            pytest.fail("不应接受 SQLite 的生产启动")
+        monkeypatch.setattr(core, "engine", postgres)
+        monkeypatch.setattr(main, "engine", postgres)
+        with TestClient(application):
+            assert domain.verified_environment(request, bound) == "production"
+            assert not domain.demo_enabled(request, bound)
+            assert domain.verified_environment(request, session) == "unverified"
+            monkeypatch.setenv("ATLAS_ENV", "development")
+            assert domain.verified_environment(request, bound) == "unverified"
+            assert not domain.demo_enabled(request, bound)
+        monkeypatch.setenv("ATLAS_ENV", "production")
+        assert domain.verified_environment(request, bound) == "unverified"
+        monkeypatch.setenv("ATLAS_ALLOW_HTTP_PEERS", "1")
+        with TestClient(application):
+            assert domain.verified_environment(request, bound) == "unverified"

@@ -166,7 +166,7 @@
     "/api/imports/demo": {
       "post": {
         "summary": "Demo",
-        "description": "以 Session、Actor 及 Window 生成合成分库并真实导入，返回批次 dict，窗口非法抛 HTTPException。",
+        "description": "以请求、会话、身份和时间窗口生成合成分库并真实导入，返回批次 dict，窗口非法或未经授权抛 HTTPException。",
         "operationId": "demo_api_imports_demo_post",
         "requestBody": {
           "content": {
@@ -206,7 +206,7 @@
     "/api/imports/sqlite": {
       "post": {
         "summary": "Upload",
-        "description": "校验 Session、Actor、七个 UploadFile、商品编码和整数秒区间，返回批次 dict，格式或范围错误抛 HTTPException。",
+        "description": "校验请求、会话、身份、七个 UploadFile、商品编码和整数秒区间，返回批次 dict，格式或范围错误抛 HTTPException。",
         "operationId": "upload_api_imports_sqlite_post",
         "requestBody": {
           "content": {
@@ -247,7 +247,7 @@
     "/api/imports": {
       "get": {
         "summary": "Batches",
-        "description": "按 Session、Actor 和分页整数查询批次摘要，返回 dict，数据库错误透传。",
+        "description": "按请求、会话、身份和分页整数查询批次摘要，返回字典，数据库错误透传。",
         "operationId": "batches_api_imports_get",
         "parameters": [
           {
@@ -928,7 +928,7 @@
     "/api/exports/{kind}": {
       "get": {
         "summary": "Export",
-        "description": "用格式字符串、Session、Actor 和可选商品字符串创建文件 Response，超限或越权抛 HTTPException。",
+        "description": "用格式字符串、请求、会话、身份和可选商品字符串创建文件响应，超限或越权抛 HTTPException。",
         "operationId": "export_api_exports__kind__get",
         "parameters": [
           {
