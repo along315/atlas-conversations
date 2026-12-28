@@ -10,11 +10,11 @@
 
 早先业务测试曾遇到结构不合格和候选证据校验错误。诊断时还出现商品类别推断错误，现对场景短语、数量和新增语句逐项核查。只保留受控的错误类别，不在日志中写入完整原始对话。词面校验无法取代人工复核。
 
-以本机 qwen2.5:3b 从合成的夜航灯咨询中提炼阅读模式问答。已核对唯一的客服原文引用，人工复核后发布第 2 版。另用 BGE-M3 建立 1024 维索引、执行语义召回并切回本地检索。准备好两套本地权重后可执行以下命令。
+以本机 qwen2.5:3b 从合成的夜航灯咨询中提炼阅读模式问答。已核对唯一的客服原文引用，人工复核后发布第 2 版。另用 BGE-M3 建立 1024 维索引、执行语义召回并切回本地检索。本次在仅绑定回环地址的 11544 端口运行两套本地权重。向量验收用例限定这个测试端口，请先在隔离实例中准备好两套权重。
 
 ```bash
 ATLAS_LLM_LIVE=1 ATLAS_LLM_MODE=cli ATLAS_LLM_MODEL=qwen2.5:3b \
-  OLLAMA_HOST=http://127.0.0.1:11434 python -m pytest -q \
+  OLLAMA_HOST=http://127.0.0.1:11544 python -m pytest -q \
   tests/test_business_evolution.py::test_live_business_extraction \
   tests/test_business_evolution.py::test_live_bge_rebuild
 ```
