@@ -21,6 +21,7 @@ def run(page: Page, shot: Callable[[str], None]) -> None:
     dialog = page.get_by_role("dialog")
     expect(dialog).to_be_visible()
     # 每次登记独立的合成来源，不修改已有知识或其他服务回流的真实记录。
+    dialog.get_by_label("商品编码").fill("TRAVEL-01")
     dialog.get_by_label("来源编号").fill("demo-trip-" + uuid4().hex[:8])
     dialog.get_by_label("问题").press_sequentially("出发前在哪里查看行前提醒？", delay=80)
     page.wait_for_timeout(700)

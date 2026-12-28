@@ -7,9 +7,10 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .cleaning import clean, quality
-from .conversation_store import Draft, Review, now
+from .conversation_store import Draft, Extraction, Review, now
 from .core import Actor, audit
-from .knowledge import EmbeddingError, build_index, encoder, vetted_script
+from .index_maintenance import lock_space
+from .knowledge import EmbeddingError, active_encoder, build_index, encoder, vetted_script
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,12 @@ def supersede_source(session: Session, me: Actor, claimed: Draft) -> None:
     siblings = list(session.scalars(select(Draft).where(
         *identity, Draft.id != claimed.id, Draft.published_version.is_not(None))))
     for previous in siblings:
+        # 同时接收来源的两个新版本时，入口预查可能都未看到对方，最终提交仍须保护商品归属。
+        if previous.product_id != claimed.product_id:
+            change(session, me, claimed, "superseded", status="revoked", reason="来源对象与已批准商品不一致",
+                   published_version=None, published_at=None, index_status="none", index_error="", lease_until=0)
+            session.commit()
+            raise HTTPException(409, "来源对象与已批准商品不一致")
         # 数字来源版本可以识别乱序到达，非数字标签只以最后一次明确审核为准。
         if (previous.source_version.isdecimal() and claimed.source_version.isdecimal()
                 and int(previous.source_version) > int(claimed.source_version)):
@@ -141,12 +148,18 @@ def review(session: Session, me: Actor, draft: Draft, action: str, reason: str) 
                 or (draft.index_status == "pending" and draft.lease_until > time.time())):
             raise HTTPException(409, "仅可重试失败或租约已过期的任务")
         changes = {}
+    # 本地语义模型允许较长的首次加载时间，租约需覆盖编码超时并预留提交时间。
     claimed = change(session, me, draft, action, **changes, index_status="pending",
-                     index_error="", lease_until=time.time() + 60)
+                     index_error="", lease_until=time.time() + 120)
+    # 审核生成的新版本可能来自提炼。以批准版本匹配，失败重试仍复用同一个审核决定。
+    origin = session.execute(select(Extraction.id, Extraction.confidence).where(
+        Extraction.shop_id == me.shop_id, Extraction.draft_id == claimed.id, Extraction.status == "accepted",
+        Extraction.accepted_version == claimed.version)).first()
+    adapter = active_encoder(session, me.shop_id)
     # 先持久化审批凭据和可接管的租约。超时、崩溃或外部返回异常均不会暴露半成品。
     session.commit()
     try:
-        article, chunks = build_index(claimed, claimed.reviewer, encoder())
+        article, chunks = build_index(claimed, claimed.reviewer, adapter)
     except EmbeddingError as error:
         logger.warning("索引失败，稿件 %s 版本 %d，%s", claimed.id, claimed.version, error)
         failed = change(session, me, claimed, "index_failed", index_status="failed",
@@ -155,8 +168,29 @@ def review(session: Session, me: Actor, draft: Draft, action: str, reason: str) 
         return summary(failed)
     # 抢占发布权后再插入索引，所有变更在一次提交中生效，丢失租约的进程丢弃计算结果。
     supersede_source(session, me, claimed)
+    space = lock_space(session, me.shop_id)
+    if encoder(space.active_mode) != adapter:
+        # 生成向量期间完成了空间切换。回滚同源替换，再将本稿件交给可恢复队列。
+        expected_revision = claimed.revision
+        identifier = claimed.id
+        session.rollback()
+        original = get_draft(session, me, identifier, expected_revision)
+        failed = change(session, me, original, "index_failed", index_status="failed",
+                        index_error="编码期间已切换向量空间，请重试", lease_until=0)
+        session.commit()
+        return summary(failed)
     published = change(session, me, claimed, "publish", index_status="ready", index_error="", lease_until=0,
                        published_at=article.published_at, published_version=article.version)
+    if origin:
+        # 保留模型对证据的置信度，工作台的规则质量分独立计算，不互相冒充。
+        article.confidence = origin.confidence
+        outcome = session.execute(update(Extraction).where(
+            Extraction.shop_id == me.shop_id, Extraction.id == origin.id, Extraction.draft_id == claimed.id,
+            Extraction.accepted_version == article.version, Extraction.status == "accepted",
+            Extraction.published_version.is_(None)).values(published_version=article.version, updated_at=now()))
+        if outcome.rowcount != 1:
+            session.rollback()
+            raise HTTPException(409, "知识提炼审核状态已变更")
     session.add_all([article, *chunks])
     session.commit()
     return summary(published)

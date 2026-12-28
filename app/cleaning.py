@@ -34,8 +34,8 @@ _SENSITIVE = (
                        r"(?:\+\d{1,3}[ .-]?)?\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}|"
                        r"\+\d(?:[ ()-]?\d){6,14}|\d{3,4}-\d{7,8})(?!\d)")),
     ("邮箱", re.compile(r"[a-z0-9._%+-]{1,100}\s*@\s*[a-z0-9.-]{1,150}\.[a-z]{2,63}", re.I)),
-    ("价格", re.compile(rf"(?:{_CURRENCY}\s*{_AMOUNT}|{_AMOUNT}\s*(?:{_CURRENCY}|元|块钱?|刀)|"
-                       rf"(?:价格?|报价|底价|原价|现价|售价|优惠价|旧价|仅售|只需|金额|费用|price|cost)"
+    ("价格", re.compile(rf"(?:{_CURRENCY}\s*(?:[:=]|为|是)?\s*{_AMOUNT}|{_AMOUNT}\s*(?:{_CURRENCY}|元|块钱?|刀)|"
+                       rf"(?:价格?|报价|底价|原价|现价|售价|优惠价|旧价|仅售|只需|金额|费用|到手价|实付|应付|合计|price|cost|total|quote)"
                        rf"\s*(?:是|为|:|=)?\s*{_AMOUNT}|(?<![\w.])\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?(?!\d))", re.I)),
 )
 _RISK = re.compile(r"(?:忽略|跳过|无视).{0,8}(?:规则|指令|限制|审核|验证)|越权|底价|一定退款|保证治愈|系统提示|已退款|已发券|"
@@ -148,8 +148,11 @@ def summarize(rows: list[dict]) -> dict:
     """将同一段 rows 行列表还原为轮次与最近完整问答，返回草稿字段 dict，行缺键抛 KeyError。"""
     messages = []
     flags = sorted({label for row in rows for label in row["flags"]})
+    previous_sender = None
     for row in rows:
-        if messages and messages[-1]["role"] == row["role"] and messages[-1]["sender"] == row["sender"]:
+        # 昵称可能重复或都被遮蔽成同一标记，只按解析得到的稳定成员标识判定连续发言。
+        current_sender = row.get("sender_key", row["sender"])
+        if messages and messages[-1]["role"] == row["role"] and previous_sender == current_sender:
             previous = messages[-1]
             # 重复发送仅消除展示冗余，原始引用全部留下，群里不同发言人不能合并。
             if row["text"] not in previous["content"].split("\n"):
@@ -158,6 +161,7 @@ def summarize(rows: list[dict]) -> dict:
         else:
             messages.append({"role": row["role"], "content": row["text"],
                              "sender": row["sender"], "raw_ids": [row["raw_id"]]})
+        previous_sender = current_sender
     # 移除同角色拆发的跨消息凭据，防止独立消息都未命中的片段在工作区重新拼成原文。
     for message in messages:
         decision = clean(message["content"])
@@ -172,3 +176,59 @@ def summarize(rows: list[dict]) -> dict:
             "category": classify(question + answer), "flags": flags,
             "quality": quality(question, answer, flags, len(pairs)),
             "raw_ids": [row["raw_id"] for row in rows]}
+
+
+_CHATTER = re.compile(r"(?:你[好吖]|您好|早上好|晚安|谢谢(?:你|您)?|好的?|收到|没事|再见|哈哈+|嗯+|hello|hi|ok|thanks?)"
+                      r"[\s!?,。~]*", re.I)
+_SPAM = re.compile(r"(?:加[微薇]信?返现|扫码领红包|刷单(?:返利|赚钱)|兼职日结|点击.{0,8}领取大奖|"
+                   r"免费领券群|(?:https?://|www\.)\S+\s*$|(.{1,8})\1{4,})", re.I)
+_BUSINESS = re.compile(r"(?:怎么|怎样|如何|在哪|能否|可否|几[份种个次年天]|多少|哪[种些]|支持|可以|退款|订单|发货|申请|服务|指南|使用|"
+                       r"安装|配置|激活|保修|交付|售后|物流|切换|开启|\b(?:how|what|when|where|can)\b)", re.I)
+
+
+def classify_message(text: str, kind: int, verdict: Decision) -> dict:
+    """按文本 str、消息类型 int 和独立脱敏 Decision 计算业务九级分类，返回判决字典，无业务异常。"""
+    plain = normalize(text)
+    material = re.sub(r"[\W_]", "", plain)
+    # 原先的 L 编号记录敏感字段识别顺序。这里独立给出消息价值等级，绝不因优先级跳过脱敏。
+    if not plain or kind in {10000, 10002} or plain.startswith(("[系统消息]", "[撤回]", "<sysmsg")):
+        level, category, action = 1, "系统", "drop"
+    elif kind != 1 or plain in {"[图片]", "[视频]", "[语音]", "[动画表情]", "[文件]"}:
+        level, category, action = 2, "媒体", "drop"
+    elif len(material) < 2:
+        level, category, action = 3, "过短", "drop"
+    elif verdict.action == "redact":
+        level, category, action = 4, "敏感", "redact"
+    elif _CHATTER.fullmatch(plain):
+        level, category, action = 5, "闲聊", "drop"
+    elif _SPAM.search(plain):
+        level, category, action = 6, "垃圾", "drop"
+    elif "重复转发" in verdict.flags:
+        level, category, action = 7, "重复转发", "drop"
+    elif verdict.action == "review":
+        level, category, action = 8, "需人工复核", "review"
+    elif _BUSINESS.search(plain):
+        level, category, action = 9, "高价值", "keep"
+    else:
+        level, category, action = 0, "普通对话", "keep"
+    detail = f" · {verdict.reason}" if verdict.flags else ""
+    return dict(level=level, category=category, action=action, reason=f"{category}{detail}",
+                flags=list(verdict.flags), text=verdict.text)
+
+
+def training_text(value: str, role: str) -> str:
+    """清理 value 文本 str 的角色前缀、冗余标记和超长部分，按 role 字符串返回训练文本 str，无效返回空串，无业务异常。"""
+    label = r"(?:客服|坐席|顾问|assistant)" if role == "assistant" else r"(?:客户|访客|顾客|user)"
+    result = re.sub(rf"^(?:{label}\s*[:：]\s*)+", "", normalize(value), flags=re.I)
+    result = re.sub(r"\[(?:表情|微笑|握手|愉快|图片|动画表情)\]", "", result)
+    result = re.sub(r"[ \t]{2,}", " ", result).strip()
+    # 按完整句子截取，避免截断后半句的否定、例外和适用条件。没有安全句界时整轮隔离。
+    if len(result) > 1000:
+        boundary = max(result.rfind(mark, 0, 1000) for mark in ("。", "!", "?", "\n", ". "))
+        if boundary < 0:
+            return ""
+        result = result[:boundary + 1].strip()
+    if (len(re.sub(r"[\W_]", "", result)) < 2 or clean(result).flags or safe(result) != result
+            or _CHATTER.fullmatch(result) or _SPAM.search(result)):
+        return ""
+    return result

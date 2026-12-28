@@ -175,6 +175,62 @@ CREATE TABLE conversation_exports (
 
 CREATE INDEX ix_export_shop_at ON conversation_exports (shop_id, at);
 
+CREATE TABLE knowledge_extractions (
+    draft_id VARCHAR NOT NULL,
+    base_article_id VARCHAR NOT NULL,
+    base_revision INTEGER NOT NULL,
+    base_version INTEGER NOT NULL,
+    status VARCHAR NOT NULL,
+    attempt INTEGER NOT NULL,
+    lease_until DOUBLE PRECISION NOT NULL,
+    mode VARCHAR NOT NULL,
+    model VARCHAR NOT NULL,
+    scene VARCHAR NOT NULL,
+    customer_script VARCHAR NOT NULL,
+    recommended_reply VARCHAR NOT NULL,
+    confidence DOUBLE PRECISION,
+    evidence JSON NOT NULL,
+    error VARCHAR NOT NULL,
+    requested_by VARCHAR NOT NULL,
+    reviewer VARCHAR,
+    reason VARCHAR NOT NULL,
+    accepted_version INTEGER,
+    published_version INTEGER,
+    created_at VARCHAR NOT NULL,
+    updated_at VARCHAR NOT NULL,
+    id VARCHAR NOT NULL,
+    shop_id VARCHAR NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE (shop_id, draft_id, base_revision),
+    UNIQUE (shop_id, draft_id, accepted_version)
+);
+
+CREATE TABLE knowledge_search_spaces (
+    revision INTEGER NOT NULL,
+    active_mode VARCHAR,
+    target_mode VARCHAR,
+    lease_until DOUBLE PRECISION NOT NULL,
+    error VARCHAR NOT NULL,
+    updated_at VARCHAR NOT NULL,
+    id VARCHAR NOT NULL,
+    shop_id VARCHAR NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE (shop_id)
+);
+
+CREATE TABLE knowledge_chunk_vectors (
+    chunk_id VARCHAR NOT NULL,
+    model VARCHAR NOT NULL,
+    dimension INTEGER NOT NULL,
+    metric VARCHAR NOT NULL,
+    vector JSON NOT NULL,
+    created_at VARCHAR NOT NULL,
+    id VARCHAR NOT NULL,
+    shop_id VARCHAR NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE (shop_id, chunk_id, model, dimension, metric)
+);
+
 CREATE TABLE atlas_sessions (
     digest VARCHAR(64) NOT NULL,
     user_id VARCHAR(64) NOT NULL,

@@ -10,10 +10,12 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from .cleaning import classify, clean, digest, quality
-from .conversation_store import Draft, ImportBatch, Preference, RawChat, Review
+from .conversation_store import Draft, Extraction, ImportBatch, Preference, RawChat, Review
 from .core import Account, Actor, actor, audit, db, flag, require
 from .distribution import Format, download, manifests, valid_value
-from .knowledge import Encoder, build_index, encoder, published, search
+from .extraction import ExtractRequest, ExtractionReview, current_mode, decide_extraction, extract, view
+from .index_maintenance import Rebuild, RetryBatch, index_state, rebuild, retry_batch
+from .knowledge import Encoder, active_encoder, build_index, published, search
 from .review_flow import get_draft, missing, record, review, save, summary
 from .shards import FILES, MAX_FILE, MAX_SECONDS, demo_files, demo_topics, import_batch, insert_unique, read_shards
 
@@ -250,8 +252,10 @@ def raw(identifier: str, session: DB, me: Actor = Depends(actor)) -> dict:
 
 
 @router.post("/ingest")
-def ingest(body: Feedback, session: DB, me: Actor = Depends(require("operator", "reviewer", "service"))) -> dict:
+def ingest(request: Request, body: Feedback, session: DB, me: Actor = Depends(require("operator", "reviewer", "service"))) -> dict:
     """将 Feedback 按 Session、Actor 的店铺与来源版本去重，返回待审 ID 等 dict，同版本异文抛 HTTPException。"""
+    if "product_id" not in body.model_fields_set and not demo_enabled(request, session):
+        raise HTTPException(422, "正式回流必须明确指定商品编码")
     source = service_code(me) if me.role == "service" else body.source
     if me.role == "service" and body.source not in {source, me.name}:
         deny(session, me, "ingest.source")
@@ -263,6 +267,12 @@ def ingest(body: Feedback, session: DB, me: Actor = Depends(require("operator", 
     external = body.external_id
     if not valid_value(external) or not re.fullmatch(r"[\w.:/-]+", external):
         external = "ref-" + digest(me.shop_id, external)
+    # 相同来源对象不能通过递增版本把已审事实悄悄换绑到另一件商品。
+    conflict = session.scalar(select(Draft.id).where(
+        Draft.shop_id == me.shop_id, Draft.source == source, Draft.external_id == external,
+        Draft.product_id != body.product_id).limit(1))
+    if conflict:
+        raise HTTPException(409, "该来源对象已绑定其他商品，请核对来源编号")
     question = clean(body.question or "这条资料说明了什么？")
     answer = clean(body.text)
     if answer.action == "drop" or question.action == "drop":
@@ -298,7 +308,7 @@ def listing(session: DB, me: Staff, status: Literal["pending", "approved", "reje
         filters.append(Draft.status == status)
     statement = select(Draft).where(*filters).order_by(Draft.updated_at.desc(), Draft.id).offset(offset).limit(limit)
     return {"items": [summary(row) for row in session.scalars(statement)], "counts": counts,
-            "total": counts[status] if status else sum(counts.values()), "mode": encoder().mode}
+            "total": counts[status] if status else sum(counts.values()), "mode": active_encoder(session, me.shop_id).mode}
 
 
 @router.get("/conversations/{identifier}")
@@ -380,3 +390,42 @@ def export(kind: Format, request: Request, session: DB, me: Consumer, product_id
     response = download(session, me, kind, product_id)
     response.headers["X-Atlas-Environment"] = environment
     return response
+
+
+
+@router.get("/conversations/{identifier}/extractions")
+def candidates(identifier: str, session: DB, me: Staff) -> dict:
+    """按稿件 ID 字符串、Session 和运营 Actor 返回最近二十次候选字典，越界抛 HTTPException。"""
+    draft = get_draft(session, me, identifier)
+    stmt = select(Extraction).where(Extraction.shop_id == me.shop_id, Extraction.draft_id == identifier)
+    rows = session.scalars(stmt.order_by(Extraction.base_revision.desc()).limit(20))
+    return {"mode": current_mode(), "items": [view(row, draft) for row in rows]}
+
+
+@router.post("/conversations/{identifier}/extract")
+def extract_article(identifier: str, body: ExtractRequest, session: DB, me: Staff) -> dict:
+    """按 ID 字符串、ExtractRequest、Session 和运营 Actor 申请模型提炼，返回候选字典，冲突抛 HTTPException。"""
+    return extract(session, me, identifier, body.revision)
+
+
+@router.post("/conversations/{identifier}/extractions/{extraction_id}/review")
+def verify_candidate(identifier: str, extraction_id: str, body: ExtractionReview, session: DB, me: Reviewer) -> dict:
+    """按两个 ID 字符串、ExtractionReview、Session 和审核 Actor 人工决定，返回稿件字典，越界或冲突抛 HTTPException。"""
+    return decide_extraction(session, me, identifier, extraction_id, body)
+
+@router.get("/index")
+def space_state(session: DB, me: Staff) -> dict:
+    """用 Session 和工作台 Actor 查看当前向量空间、片段覆盖和失败数，返回字典，数据库错误透传。"""
+    return index_state(session, me.shop_id)
+
+
+@router.post("/index/rebuild")
+def rebuild_index(body: Rebuild, session: DB, me: Reviewer) -> dict:
+    """按 Rebuild、Session 和审核 Actor 分批重建缺失片段，返回字典，修订或租约冲突抛 HTTPException。"""
+    return rebuild(session, me, body)
+
+
+@router.post("/index/retry")
+def retry_failed(body: RetryBatch, session: DB, me: Reviewer) -> dict:
+    """按 RetryBatch、Session 和审核 Actor 恢复到期或失败稿件，返回逐项字典，数据库错误透传。"""
+    return retry_batch(session, me, body.limit)

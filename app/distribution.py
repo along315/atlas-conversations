@@ -4,13 +4,14 @@ import hashlib
 import io
 import json
 import os
+import re
 from typing import Literal
 
 from fastapi import HTTPException, Response
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session, load_only
 
-from .cleaning import clean, safe
+from .cleaning import clean, safe, training_text
 from .conversation_store import Article, Chunk, Draft, Manifest, Preference
 from .core import Actor, audit
 from .knowledge import published
@@ -38,6 +39,18 @@ def export_row(kind: Format, draft: Draft, article: Article, preference: Prefere
     meta = dict(id=draft.id, version=article.version, source=article.source, source_version=article.source_version,
                 conversation_id=article.conversation_id, product_id=draft.product_id)
     turns = [{"role": m["role"], "content": m["content"]} for m in script]
+    if kind in {"sharegpt", "alpaca", "openai", "dpo"}:
+        # 所有训练格式按完全相同的轮次清理，避免同一版本的偏好对与 SFT 样本错题。
+        cleaned = []
+        for index in range(0, len(turns), 2):
+            question = training_text(turns[index]["content"], "user")
+            answer = training_text(turns[index + 1]["content"], "assistant")
+            if not question or not answer:
+                if index == len(turns) - 2:
+                    return None
+                continue
+            cleaned.extend([{"role": "user", "content": question}, {"role": "assistant", "content": answer}])
+        turns = cleaned
     if kind == "sharegpt":
         return dict(meta, conversations=[{"from": "human" if t["role"] == "user" else "gpt", "value": t["content"]}
                                          for t in turns])
@@ -53,7 +66,10 @@ def export_row(kind: Format, draft: Draft, article: Article, preference: Prefere
         if (not preference or preference.annotation not in {"human", "demo"}
                 or not valid_value(preference.rejected) or preference.rejected.casefold() == answer.casefold()):
             return None
-        return dict(meta, prompt=question, chosen=answer, rejected=preference.rejected,
+        alternative = training_text(preference.rejected, "assistant")
+        if not alternative or re.sub(r"[\W_]", "", alternative.casefold()) == re.sub(r"[\W_]", "", answer.casefold()):
+            return None
+        return dict(meta, prompt=question, chosen=answer, rejected=alternative,
                     annotation=preference.annotation, annotator=preference.actor)
     return dict(meta, question=question, reference_answer=answer, scene=article.scene,
                 confidence=article.confidence, article_id=article.id)

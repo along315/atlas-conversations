@@ -63,3 +63,13 @@
   .app[data-product="conversations"] .review-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px }
   .app[data-product="conversations"] .review-metrics button { padding:9px }
 }
+
+/* 模型证据独立于问答草稿，复核时始终能对照原句和发布修订号。 */
+.app[data-product="conversations"] .rv-extraction {
+  border-top: 1px solid var(--line);
+  padding-block: 18px;
+}
+.app[data-product="conversations"] .rv-extraction h3 svg { color: var(--primary); margin-right: 5px; }
+.app[data-product="conversations"] .rv-extraction fieldset { background: var(--surface); }
+.app[data-product="conversations"] .rv-proof { border-left: 3px solid #83c9bf; padding-left: 13px; font-size: 13px; }
+.app[data-product="conversations"] .rv-proof p { margin-top: 5px; white-space: pre-wrap; }

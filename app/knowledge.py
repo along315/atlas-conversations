@@ -10,11 +10,11 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import Select, and_, select
+from sqlalchemy import Select, and_, or_, select
 from sqlalchemy.orm import Session, defer, load_only
 
 from .cleaning import clean, safe
-from .conversation_store import Article, Chunk, Draft, now, uid
+from .conversation_store import Article, Chunk, ChunkVector, Draft, Extraction, SearchSpace, now, uid
 
 
 class EmbeddingError(Exception):
@@ -62,6 +62,8 @@ class Encoder:
                     values[index % self.dimension] += math.sqrt(count)
                 vectors.append(unit(values))
             return vectors
+        if self.mode == "ollama":
+            return self.ollama(texts)
         if self.mode != "dashscope":
             raise EmbeddingError("嵌入模式配置无效")
         endpoint = os.getenv("ATLAS_EMBEDDING_URL", "")
@@ -96,12 +98,59 @@ class Encoder:
             raise EmbeddingError("嵌入连接或响应格式异常") from None
 
 
-def encoder() -> Encoder:
-    """从显式环境配置选择 Encoder。无参数，返回适配器，配置错误在编码时报告。"""
-    mode = os.getenv("ATLAS_EMBEDDING_MODE", "local")
+    def ollama(self, texts: list[str]) -> list[list[float]]:
+        """向部署指定的本地服务批量提交字符串列表，返回同序单位向量列表，超时、配置和协议错误抛 EmbeddingError。"""
+        root = os.getenv("ATLAS_OLLAMA_EMBEDDING_HOST") or os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
+        root = root.rstrip("/")
+        try:
+            parts = urlsplit(root)
+            if (parts.scheme != "http" or parts.hostname not in {"localhost", "127.0.0.1", "::1", "ollama"}
+                    or parts.username is not None or parts.path or parts.query or parts.fragment or not parts.port):
+                raise EmbeddingError("本地嵌入服务仅可使用明确端口的回环或独立容器地址")
+            # 禁止自动截断，避免索引实际编码的内容与审核记录不一致。
+            with httpx.Client(timeout=httpx.Timeout(90, connect=4), trust_env=False, follow_redirects=False) as client:
+                response = client.post(root + "/api/embed", json={"model": self.model, "input": texts, "truncate": False})
+            if response.status_code != 200:
+                raise EmbeddingError(f"本地向量服务返回 HTTP {response.status_code}")
+            payload = response.json()
+            vectors = payload["embeddings"]
+            if (payload.get("model") != self.model or not isinstance(vectors, list) or len(vectors) != len(texts)
+                    or any(not isinstance(v, list) or len(v) != self.dimension for v in vectors)):
+                raise EmbeddingError("本地向量返回的模型、数量或维度不一致")
+            return [unit(v) for v in vectors]
+        except httpx.TimeoutException:
+            raise EmbeddingError("本地向量服务请求超时") from None
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            raise EmbeddingError("本地向量服务连接或格式异常") from None
+
+
+def encoder(mode: str | None = None) -> Encoder:
+    """根据可选模式 str 或部署默认值选择 Encoder，返回适配器，配置错误在编码时报告。"""
+    if mode is None:
+        mode = os.getenv("ATLAS_EMBEDDING_MODE", "local")
+    if mode == "ollama":
+        return Encoder(mode, "bge-m3:latest", 1024)
     if mode == "local":
         return Encoder(mode, "local-zh-bigram-v1", 512)
     return Encoder(mode, "text-embedding-v3", 1024)
+
+
+def active_encoder(session: Session, shop_id: str) -> Encoder:
+    """按 Session 和店铺标识 str 取得已切换成功的 Encoder，无覆盖时沿用部署配置，数据库错误透传。"""
+    mode = session.scalar(select(SearchSpace.active_mode).where(SearchSpace.shop_id == shop_id))
+    return encoder(mode)
+
+
+def vector_join(adapter: Encoder):
+    """按 Encoder 构造当前片段附加向量的 SQLAlchemy 连接条件，返回布尔表达式，无业务异常。"""
+    return and_(ChunkVector.shop_id == Chunk.shop_id, ChunkVector.chunk_id == Chunk.id,
+                ChunkVector.model == adapter.model, ChunkVector.dimension == adapter.dimension,
+                ChunkVector.metric == "cosine")
+
+
+def native_space(adapter: Encoder):
+    """按 Encoder 构造片段主向量的空间匹配条件，返回 SQLAlchemy 布尔表达式，无业务异常。"""
+    return and_(Chunk.model == adapter.model, Chunk.dimension == adapter.dimension, Chunk.metric == "cosine")
 
 
 def vetted_script(draft: Draft) -> list[dict]:
@@ -156,7 +205,9 @@ def published(shop_id: str) -> Select:
 def search(session: Session, shop_id: str, query: str, product: str | None, scene: str | None,
            threshold: float, limit: int, offset: int, identifier: str | None = None) -> dict:
     """按 Session、店铺/查询/商品/场景字符串、置信度浮点、分页整数及可选 ID 检索，返回 dict，编码失败抛 HTTPException。"""
-    adapter = encoder()
+    adapter = active_encoder(session, shop_id)
+    # 先结束配置读取事务，远端编码不能长期占用数据库连接。
+    session.commit()
     term = safe(query)
     if query.strip() and not term:
         return {"items": [], "mode": adapter.mode, "total": 0}
@@ -167,19 +218,24 @@ def search(session: Session, shop_id: str, query: str, product: str | None, scen
     stmt = published(shop_id).options(load_only(Draft.id, Draft.product_id), defer(Article.script))
     stmt = stmt.add_columns(Chunk).join(Chunk, and_(
         Chunk.shop_id == Article.shop_id, Chunk.article_id == Article.id)).where(Article.confidence >= threshold)
+    stmt = stmt.add_columns(Extraction.id).outerjoin(Extraction, and_(
+        Extraction.shop_id == Draft.shop_id, Extraction.draft_id == Draft.id,
+        Extraction.accepted_version == Article.version, Extraction.published_version == Article.version,
+        Extraction.status == "accepted"))
     if product:
         stmt = stmt.where(Draft.product_id == product)
     if scene:
         stmt = stmt.where(Article.scene == scene)
     if identifier:
         stmt = stmt.where(Draft.id == identifier)
+    stmt = stmt.outerjoin(ChunkVector, vector_join(adapter))
     if term:
-        stmt = stmt.where(Chunk.model == adapter.model, Chunk.dimension == adapter.dimension, Chunk.metric == "cosine")
+        stmt = stmt.where(or_(native_space(adapter), ChunkVector.id.is_not(None))).add_columns(ChunkVector.vector)
     else:
-        stmt = stmt.where(Chunk.position == 0).options(defer(Chunk.vector))
+        stmt = stmt.where(Chunk.position == 0).options(defer(Chunk.vector)).add_columns(ChunkVector.id)
     matches = {}
     keywords = set(grams(term))
-    for draft, article, chunk in session.execute(stmt.execution_options(yield_per=128)):
+    for draft, article, chunk, extraction_id, alternate in session.execute(stmt.execution_options(yield_per=128)):
         relevance = 1.0
         if vector:
             body = article.question + "\n" + chunk.text
@@ -187,9 +243,10 @@ def search(session: Session, shop_id: str, query: str, product: str | None, scen
             overlap = keywords.intersection(tokens)
             exact = term.casefold() in body.casefold()
             # 本地哈希会碰撞，必须还有真实词面证据。远程语义模式允许高相似度补召回。
-            if len(chunk.vector) != adapter.dimension:
+            values = alternate if alternate is not None else chunk.vector
+            if len(values) != adapter.dimension:
                 continue
-            cosine = sum(a * b for a, b in zip(vector, chunk.vector, strict=True))
+            cosine = sum(a * b for a, b in zip(vector, values, strict=True))
             if not exact and not overlap and (adapter.mode == "local" or cosine < 0.55):
                 continue
             relevance = min(1.0, 0.55 * max(0, cosine) + 0.30 * len(overlap) / max(1, len(keywords))
@@ -202,12 +259,14 @@ def search(session: Session, shop_id: str, query: str, product: str | None, scen
                 or chunk.text not in reply or not safe(article.scene)):
             continue
         matches[draft.id] = dict(id=draft.id, article_id=article.id, chunk_id=chunk.id, version=article.version,
-                                 shop_id=shop_id, status="approved", active=True,
+                                 shop_id=shop_id, status="approved", active=True, extraction_id=extraction_id,
+                                 origin="llm_reviewed" if extraction_id else "manual",
                                  product_id=draft.product_id, text=reply, recommended_reply=reply,
                                  question=question, scene=safe(article.scene), confidence=article.confidence,
                                  source=article.source, source_version=article.source_version, reviewer=article.reviewer,
                                  published_at=article.published_at, score=round(relevance, 6),
                                  kind="article", title=question, chunk_text=safe(chunk.text),
-                                 model=chunk.model, metric=chunk.metric, dimension=chunk.dimension)
+                                 model=adapter.model if alternate is not None else chunk.model, metric=chunk.metric,
+                                 dimension=adapter.dimension if alternate is not None else chunk.dimension)
     ordered = sorted(matches.values(), key=itemgetter("score", "published_at", "id"), reverse=True)
     return {"items": ordered[offset:offset + limit], "total": len(ordered), "mode": adapter.mode}

@@ -4,7 +4,7 @@ import { api } from "./api"
 import { dateText, Dialog, failure, Pages, useQuery, Waiting } from "./ReviewUI"
 
 type Batch = {id:string; read:number; inserted:number; duplicates:number; filtered:number; created:number; at:string}
-type Line = {id:string; shard:string; source_id:string; conversation:string; sender:string; timestamp:number; text:string; action:string; reason:string; flags:string[]; raw_id:string}
+type Line = {id:string; shard:string; source_id:string; conversation:string; sender:string; timestamp:number; text:string; action:string; reason:string; category?:string; level?:number; flags:string[]; raw_id:string}
 type ImportProps = {admin:boolean; inspect:(id?:string)=>void; lock:(value:boolean)=>void; busy:boolean}
 const actions:Record<string,string> = {keep:"保留",redact:"脱敏",drop:"过滤",duplicate:"重复",review:"待复核"}
 const tones:Record<string,string> = {keep:"success",redact:"info",drop:"danger",duplicate:"neutral",review:"warning"}
@@ -100,7 +100,7 @@ export default function ImportDesk({admin,inspect,busy,lock}:ImportProps) {
       </div></div>
       <form onSubmit={submit} className="stack">
         {upload && <>
-          <label className="field">商品编码<input name="product_id" required maxLength={80} pattern="[A-Za-z0-9_:\x2D]{1,80}" defaultValue={demoEnabled?"TRAVEL-01":""} disabled={busy}/></label>
+          <label className="field">商品编码<input name="product_id" required maxLength={80} pattern="[A-Za-z0-9_:\x2D]{1,80}" disabled={busy}/></label>
           <label>MSG0.db 至 MSG5.db 和 MicroMsg.db<input name="files" type="file" multiple required accept=".db" disabled={busy} onChange={preview}/></label>
           <div className="actions">{shards.map(/** 核对七库覆盖情况。参数为期望文件名字符串，返回就绪标记，无异常。 */
             name=>{
@@ -138,10 +138,15 @@ export default function ImportDesk({admin,inspect,busy,lock}:ImportProps) {
 function BatchTable({data,admin}:{data:Batch & {items:Line[]};admin:boolean}) {
   const [filter,setFilter] = useState("")
   const [offset,setOffset] = useState(0)
+  const [category,setCategory] = useState("")
   const [original,setOriginal] = useState<Line>()
   const limit = 20
   const rows = data.items.filter(/** 按当前操作筛选。参数为清洗行，返回布尔值，无异常。 */
-    row=>!filter||row.action===filter)
+    row=>(!filter||row.action===filter) && (!category || row.category===category))
+  const categories = new Set<string>()
+  for (const row of data.items) if (row.category) categories.add(row.category)
+  /** 选择规则分类后重新从首行定位。参数 event 为 HTMLSelectElement 变更事件，无返回值及异常。 */
+  function byCategory(event:ChangeEvent<HTMLSelectElement>) {setOffset(0);setCategory(event.target.value)}
   /** 查看有权读取的单条原文。参数 event 为行按钮事件，无返回值及异常。 */
   function raw(event:MouseEvent<HTMLButtonElement>) {setOriginal(rows[Number(event.currentTarget.value)])}
   /** 关闭原文。无参数、返回值及异常。 */
@@ -154,10 +159,13 @@ function BatchTable({data,admin}:{data:Batch & {items:Line[]};admin:boolean}) {
       <span>重复<strong>{data.duplicates}</strong></span><span>过滤<strong>{data.filtered}</strong></span><span>新建会话段<strong>{data.created}</strong></span>
     </div>
     <div className="between"><h3><ShieldCheck size={17}/> 清洗明细 · {rows.length}</h3>
+      <div className="actions">{categories.size>0 && <select aria-label="规则分类" value={category} onChange={byCategory}>
+        <option value="">全部分类</option>{Array.from(categories).map(/** 显示当前批次真实分类。参数为分类字符串，返回选项，无异常。 */
+          name=><option key={name} value={name}>{name}</option>)}</select>}
       <select className="rv-batches" aria-label="处理结果" onChange={change} value={filter}>
         <option value="">全部结果</option>{Object.entries(actions).map(/** 显示操作名称。参数为键值对，返回选项，无异常。 */
           ([key,name])=><option key={key} value={key}>{name}</option>)}
-      </select>
+      </select></div>
     </div>
     {rows.length ? <div className="table-wrap"><table>
       <thead><tr><th>消息来源</th><th>会话 / 发送者</th><th>脱敏内容</th><th>处理</th><th>判定依据</th>{admin && <th>受限区</th>}</tr></thead>
@@ -166,7 +174,7 @@ function BatchTable({data,admin}:{data:Batch & {items:Line[]};admin:boolean}) {
           <td>{row.shard} · {row.source_id}<br/><small>{new Date(row.timestamp*1000).toLocaleString("zh-CN")}</small></td>
           <td>{row.conversation}<br/><small>{row.sender}</small></td><td className="wrap rv-text">{row.text || "—"}</td>
           <td><span className={"badge "+tones[row.action]}>{actions[row.action]}</span></td>
-          <td className="wrap">{row.reason}<br/><small>{row.flags.join(" · ")}</small></td>
+          <td className="wrap">{row.category && <div><strong>{row.level ? "第 "+row.level+" 级 · " : ""}{row.category}</strong></div>}{row.reason}<br/><small>{row.flags.join(" · ")}</small></td>
           {admin && <td><button className="link" value={index+offset} onClick={raw}>原文对照</button></td>}
         </tr>)}</tbody>
     </table></div> : <p className="empty">没有符合条件的消息</p>}

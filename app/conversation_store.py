@@ -172,3 +172,61 @@ class Manifest(TenantRecord, Base):
     format: Mapped[str]
     digest: Mapped[str]
     samples: Mapped[list] = mapped_column(JSON)
+
+
+class Extraction(TenantRecord, Base):
+    """保存一次已审文章的提炼候选及其租约、复核人和新发布版本，独立于可对外读取的知识。"""
+
+    __tablename__ = "knowledge_extractions"
+    __table_args__ = (
+        UniqueConstraint("shop_id", "draft_id", "base_revision"),
+        UniqueConstraint("shop_id", "draft_id", "accepted_version"),
+    )
+    draft_id: Mapped[str]
+    base_article_id: Mapped[str]
+    base_revision: Mapped[int]
+    base_version: Mapped[int]
+    status: Mapped[str]
+    attempt: Mapped[int]
+    lease_until: Mapped[float]
+    mode: Mapped[str]
+    model: Mapped[str] = mapped_column(default="")
+    scene: Mapped[str] = mapped_column(default="")
+    customer_script: Mapped[str] = mapped_column(default="")
+    recommended_reply: Mapped[str] = mapped_column(default="")
+    confidence: Mapped[float | None]
+    evidence: Mapped[list] = mapped_column(JSON, default=list)
+    error: Mapped[str] = mapped_column(default="")
+    requested_by: Mapped[str]
+    reviewer: Mapped[str | None]
+    reason: Mapped[str] = mapped_column(default="")
+    accepted_version: Mapped[int | None]
+    published_version: Mapped[int | None]
+    created_at: Mapped[str] = mapped_column(default=now)
+    updated_at: Mapped[str] = mapped_column(default=now)
+
+
+class SearchSpace(TenantRecord, Base):
+    """每店一行，控制当前检索空间、分批重建目标、竞争租约和失败恢复。"""
+
+    __tablename__ = "knowledge_search_spaces"
+    __table_args__ = (UniqueConstraint("shop_id"),)
+    revision: Mapped[int] = mapped_column(default=0)
+    active_mode: Mapped[str | None]
+    target_mode: Mapped[str | None]
+    lease_until: Mapped[float] = mapped_column(default=0.0)
+    error: Mapped[str] = mapped_column(default="")
+    updated_at: Mapped[str] = mapped_column(default=now)
+
+
+class ChunkVector(TenantRecord, Base):
+    """保存已发布片段在其他兼容空间的向量，重建失败不覆盖当前生产向量。"""
+
+    __tablename__ = "knowledge_chunk_vectors"
+    __table_args__ = (UniqueConstraint("shop_id", "chunk_id", "model", "dimension", "metric"),)
+    chunk_id: Mapped[str]
+    model: Mapped[str]
+    dimension: Mapped[int]
+    metric: Mapped[str]
+    vector: Mapped[list] = mapped_column(JSON)
+    created_at: Mapped[str] = mapped_column(default=now)

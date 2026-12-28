@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type MouseEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react"
 import { BookOpen, CheckCircle2, Download, FileCheck2, RefreshCw, Search } from "lucide-react"
 import { api } from "./api"
 import { dateText, failure, Pages, params, useQuery, Waiting } from "./ReviewUI"
@@ -6,7 +6,7 @@ import { dateText, failure, Pages, params, useQuery, Waiting } from "./ReviewUI"
 type Article = {
   id:string; article_id:string; chunk_id:string; version:number; product_id:string; question:string; scene:string
   confidence:number; source:string; source_version:string; reviewer:string; published_at:string; score:number
-  recommended_reply:string; chunk_text:string; model:string; metric:string; dimension:number
+  recommended_reply:string; origin?:string; extraction_id?:string|null; chunk_text:string; model:string; metric:string; dimension:number
 }
 type Manifest = {id:string; format:string; count:number; at:string; affected:number; digest:string; samples:{row:number; id:string; version:number; source:string; article_id:string; chunk_id:string; active:boolean}[]}
 type Trace = {inspect?:(id:string)=>void}
@@ -14,7 +14,7 @@ const formats:Record<string,string> = {sharegpt:"ShareGPT · 多轮对话",alpac
 
 /** 检索已审核知识并展示召回依据。参数 inspect 为可选的会话跳转函数，返回知识工作区，请求异常可重试。 */
 export function Knowledge({inspect}:Trace) {
-  const [filters,setFilters] = useState<Record<string,string>>({product_id:"TRAVEL-01"})
+  const [filters,setFilters] = useState<Record<string,string>>({})
   const [offset,setOffset] = useState(0)
   const [epoch,setEpoch] = useState(0)
   const limit = 10
@@ -32,9 +32,9 @@ export function Knowledge({inspect}:Trace) {
     <div className="page-head"><div><h1>知识检索</h1><p>检索当前生效的问答，核对命中片段、置信度与审核版本。</p></div>
       {result.data && <span className="badge info">{result.data.mode==="local"?"本地索引":result.data.mode}</span>}</div>
     <form className="panel toolbar" onSubmit={submit}>
-      <label className="field">关键词<input name="q" type="search" placeholder="搜索已发布知识"/></label>
-      <label className="field">商品编码<input name="product_id" maxLength={80} defaultValue="TRAVEL-01" placeholder="全部商品"/></label>
-      <label className="field">场景<input name="scene" placeholder="全部场景"/></label>
+      <label className="field">关键词<input name="q" type="search" maxLength={1000} placeholder="搜索已发布知识"/></label>
+      <label className="field">商品编码<input name="product_id" maxLength={80} placeholder="全部商品"/></label>
+      <label className="field">场景<input name="scene" maxLength={64} placeholder="全部场景"/></label>
       <label className="field">最低置信度<input name="min_confidence" type="number" min="0" max="1" step="0.01" placeholder="0 至 1"/></label>
       <button className="primary"><Search/>检索</button>
     </form>
@@ -45,12 +45,14 @@ export function Knowledge({inspect}:Trace) {
           <div className="panel-head"><h2><BookOpen/>{article.question}</h2><span className="badge success">v{article.version} · {article.scene}</span></div>
           <p className="rv-text">{article.recommended_reply}</p>
           <div className="actions">
-            <span className="tag">{article.product_id}</span><span className="tag">置信度 {(article.confidence*100).toFixed(0)}%</span>
+            <span className="tag">{article.product_id}</span>
+            {article.origin && <span className="tag">{article.origin==="llm_reviewed"?"模型提炼 · 人工复核":"人工发布"}</span>}<span className="tag">置信度 {(article.confidence*100).toFixed(0)}%</span>
             {filters.q?.trim() && <span className="tag">相关度 {article.score.toFixed(3)}</span>}
             <small>{article.source} · {article.reviewer} · {dateText(article.published_at)}</small>
           </div>
           <div className="between"><details><summary>索引与来源</summary>
             <dl className="kv"><dt>知识编号</dt><dd>{article.id}</dd><dt>文章编号</dt><dd>{article.article_id}</dd>
+              {article.extraction_id && <><dt>提炼编号</dt><dd className="mono">{article.extraction_id}</dd></>}
               <dt>来源版本</dt><dd>{article.source_version}</dd><dt>命中片段</dt><dd>{article.chunk_text}</dd>
               <dt>片段编号</dt><dd>{article.chunk_id}</dd><dt>向量空间</dt><dd>{article.model} · {article.dimension} 维 · {article.metric}</dd>
             </dl>
@@ -70,6 +72,12 @@ export function Exports({inspect,busy,lock}:Trace & {busy:boolean;lock:(value:bo
   const [offset,setOffset] = useState(0)
   const [epoch,setEpoch] = useState(0)
   const limit = 8
+  const delivery = useRef<AbortController|null>(null)
+  /** 账号切换、退出或卸载后立即终止文件交付。无参数，返回清理函数，无异常。 */
+  useEffect(() => {
+    /** 禁止旧身份的迟到文件触发浏览器下载。无参数、返回值或异常。 */
+    return () => delivery.current?.abort()
+  },[])
   const result = useQuery<{items:Manifest[]}>("/api/exports?"+params({limit,offset}),epoch)
   /** 手动刷新撤回影响。无参数、返回值及异常。 */
   function reload() {setEpoch(epoch+1)}
@@ -78,6 +86,9 @@ export function Exports({inspect,busy,lock}:Trace & {busy:boolean;lock:(value:bo
   /** 生成真实二进制产物。参数 event 为导出表单事件，返回空任务。非下载响应视作错误，拒绝保存。 */
   async function submit(event:FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (busy || delivery.current) return
+    const controller = new AbortController()
+    delivery.current = controller
     const form = new FormData(event.currentTarget)
     const format = String(form.get("format"))
     const product_id = String(form.get("product_id"))
@@ -86,7 +97,7 @@ export function Exports({inspect,busy,lock}:Trace & {busy:boolean;lock:(value:bo
     lock(true)
     try {
       // 公共 JSON 客户端会解析内容，导出需保留 CSV、JSONL 原始字节与响应头中的凭证。
-      const response = await fetch("/api/exports/"+format+"?"+params({product_id}),{mode:"same-origin",credentials:"same-origin",cache:"no-store"})
+      const response = await fetch("/api/exports/"+format+"?"+params({product_id}),{mode:"same-origin",credentials:"same-origin",cache:"no-store",redirect:"error",signal:controller.signal})
       if (response.status===401) await api("/api/auth/me")
       if (!response.ok) {
         const detail = response.headers.get("content-type")?.includes("json") ? (await response.json()).detail : ""
@@ -94,8 +105,10 @@ export function Exports({inspect,busy,lock}:Trace & {busy:boolean;lock:(value:bo
       }
       const id = response.headers.get("X-Export-Id")
       if (!id || !response.headers.get("Content-Disposition")?.includes("attachment")) throw new Error("未收到有效的下载凭证。")
+      const content = await response.blob()
+      if (controller.signal.aborted) return
       const link = document.createElement("a")
-      link.href = URL.createObjectURL(await response.blob())
+      link.href = URL.createObjectURL(content)
       link.download = format+"-"+id+(format==="openai"?".jsonl":format==="rag"?".csv":".json")
       link.click()
       /** 延迟释放下载引用。无参数、返回值及异常。 */
@@ -104,7 +117,7 @@ export function Exports({inspect,busy,lock}:Trace & {busy:boolean;lock:(value:bo
       setOffset(0)
       reload()
     } catch(cause) {setError(failure(cause))}
-    finally {lock(false)}
+    finally {delivery.current = null; lock(false)}
   }
   return <>
     <div className="page-head"><div><h1>数据导出</h1><p>从生效版本生成文件，DPO 仅收录已标注偏好对。</p></div></div>

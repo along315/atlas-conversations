@@ -1,4 +1,4 @@
-"""仅支持合成、明文、固定结构的 SQLite 导出包，所有读取均在内存进行。"""
+"""按固定目标表读取获授权的 SQLite 明文多表导出包，所有读取均在内存进行。"""
 import sqlite3
 from contextlib import closing, contextmanager
 from operator import itemgetter
@@ -10,7 +10,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from .cleaning import clean, digest, segments, summarize
+from .cleaning import classify_message, clean, digest, segments, summarize
 from .conversation_store import Draft, ImportBatch, RawChat, uid
 
 MSG = tuple(f"MSG{i}.db" for i in range(6))
@@ -86,14 +86,14 @@ def demo_files(shop_id: str) -> dict[str, bytes]:
 def read_db(data: bytes, table: str) -> Iterator[sqlite3.Connection]:
     """按 data 字节和 table 固定表名打开只读内存库，迭代返回连接，异常格式抛 HTTPException。"""
     if not data.startswith(b"SQLite format 3\x00") or len(data) > MAX_FILE:
-        raise HTTPException(422, "文件不是受支持的 SQLite 合成分库或超过 2 MiB")
+        raise HTTPException(422, "文件不是受支持的 SQLite 明文分库或超过 2 MiB")
     try:
         with closing(sqlite3.connect(":memory:")) as db:
             db.deserialize(data)
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
             db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
-            db.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 32)
+            db.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 256)
             db.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
             # 对畸形库限制虚拟机执行步数，拒绝对象伪装成普通表的视图、虚拟表及触发器。
             def interrupt() -> int:
@@ -101,10 +101,14 @@ def read_db(data: bytes, table: str) -> Iterator[sqlite3.Connection]:
                 return 1
 
             db.set_progress_handler(interrupt, 500_000)
-            schema = db.execute("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").fetchall()
-            if (len(schema) != 1 or schema[0][:2] != ("table", table)
-                    or not str(schema[0][2]).upper().startswith("CREATE TABLE ")):
-                raise HTTPException(422, f"分库必须只含普通表 {table}")
+            schema = db.execute("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 257").fetchall()
+            # 真实导出常有辅助表、索引及扩展列。只读指定普通表，拒绝任何可执行对象和虚拟表。
+            if (len(schema) > 256 or not any(kind == "table" and name.lower() == table.lower()
+                                            for kind, name, _ in schema)
+                    or any(kind not in {"index", "table"} or (
+                        kind == "table" and not str(sql).upper().startswith("CREATE TABLE "))
+                        for kind, _, sql in schema)):
+                raise HTTPException(422, f"分库需包含普通表 {table}，不允许视图、触发器或虚拟表")
             yield db
     except (sqlite3.Error, UnicodeError, OverflowError):
         raise HTTPException(422, f"{table} 分库损坏、字段不符或超过读取预算") from None
@@ -115,7 +119,13 @@ def read_shards(files: dict[str, bytes], start: int, end: int) -> list[dict]:
     if set(files) != FILES or not 0 <= start <= end <= MAX_SECONDS:
         raise HTTPException(422, "请提供 MSG0.db 至 MSG5.db 和 MicroMsg.db，并检查起止秒数")
     with read_db(files[CONTACTS], "Contact") as db:
-        names = db.execute("SELECT UserName,NickName FROM Contact LIMIT ?", (MAX_ROWS + 1,)).fetchall()
+        columns = {col[1].casefold() for col in db.execute("PRAGMA table_info(Contact)")}
+        fields = "UserName,NickName,Remark" if "remark" in columns else "UserName,NickName,NULL"
+        names = []
+        for account, nick, remark in db.execute("SELECT " + fields + " FROM Contact LIMIT ?", (MAX_ROWS + 1,)):
+            # 正式明文导出的备注名优先，空备注回落昵称，空昵称也不能暴露内部账号。
+            display = (remark.strip() if isinstance(remark, str) else "") or nick or "未知联系人"
+            names.append((account, display))
         if len(names) > MAX_ROWS or any(not isinstance(x, str) or not 1 <= len(x) <= 120 or "\x00" in x for pair in names for x in pair):
             raise HTTPException(422, "联系人数量或名称不符合要求")
         contacts = dict(names)
@@ -136,7 +146,7 @@ def read_shards(files: dict[str, bytes], start: int, end: int) -> list[dict]:
                 sender = talker
                 body = content
                 if not outgoing and talker.endswith("@chatroom"):
-                    member, sep, message = content.partition(":\n")
+                    member, sep, message = content.replace("\r\n", "\n").partition(":\n")
                     if sep and 0 < len(member) <= 120:
                         sender, body = member, message
                     else:
@@ -145,6 +155,7 @@ def read_shards(files: dict[str, bytes], start: int, end: int) -> list[dict]:
                 rows.append({"shard": shard, "source_id": str(local_id), "timestamp": moment,
                              "conversation": talker, "sender": "客服" if outgoing else nickname,
                              "role": "assistant" if outgoing else "user", "kind": kind,
+                             "sender_key": "operator" if outgoing else digest(talker, sender),
                              "original": content, "body": body, "order": len(rows)})
     return rows
 
@@ -172,17 +183,17 @@ def import_batch(session: Session, shop_id: str, records: list[dict], product_id
         raw_id, inserted = insert_unique(session, RawChat, dict(data, shop_id=shop_id, fingerprint=fingerprint,
                                                               text=row["original"]), ["shop_id", "fingerprint"])
         verdict = clean(row["body"], row["kind"])
-        item = dict(data, id=uid(), raw_id=raw_id, flags=list(verdict.flags), text=verdict.text,
-                    action=verdict.action, reason=verdict.reason)
+        item = dict(data, id=uid(), raw_id=raw_id, **classify_message(row["body"], row["kind"], verdict))
         # 联系人内部标识可能本身就是电话或邮箱，工作区只显示稳定假名。
         item["conversation"] = "会话-" + digest(shop_id, row["conversation"])[:12]
         if not inserted:
             duplicate_count += 1
             item.update(action="duplicate", reason="会话、时间和内容重复")
-        elif verdict.action == "drop":
+        elif item["action"] == "drop":
             filtered += 1
         else:
-            eligible.append(dict(item, shop_id=shop_id, order=row["order"], conversation=row["conversation"]))
+            eligible.append(dict(item, shop_id=shop_id, order=row["order"], conversation=row["conversation"],
+                                 sender_key=row.get("sender_key", row["sender"])))
         details.append(item)
     for segment in segments(eligible):
         info = summarize(segment)
